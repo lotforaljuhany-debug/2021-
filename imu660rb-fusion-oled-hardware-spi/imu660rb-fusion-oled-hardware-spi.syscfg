@@ -128,7 +128,8 @@ GPIO5.associatedPins[0].$name       = "PIN_ULTRASONIC_TRIG";
 GPIO5.associatedPins[0].pin.$assign = "PB16";
 GPIO5.associatedPins[1].$name       = "PIN_ULTRASONIC_ECHO";
 GPIO5.associatedPins[1].direction   = "INPUT";
-GPIO5.associatedPins[1].pin.$assign = "PB15";
+/* PB15 is now UART2_TX for MaixCAM; PA16 is a free BoosterPack GPIO. */
+GPIO5.associatedPins[1].pin.$assign = "PA16";
 
 GPIO6.$name                         = "Gray_Address";
 GPIO6.associatedPins.create(3);
@@ -209,10 +210,10 @@ UART1.rxFifoThreshold                    = "DL_UART_RX_FIFO_LEVEL_ONE_ENTRY";
 UART1.enabledInterrupts                  = ["RX"];
 UART1.enableDMARX                        = false;
 UART1.enableDMATX                        = false;
-/* PA21/PA22 are exposed by the device pinmux as UART2 TX/RX. */
+/* LP-MSPM0G3507 exposes PB15/PA22 as UART2 TX/RX. PA21/PA23 are VREF pins. */
 UART1.peripheral.$assign                 = "UART2";
 UART1.peripheral.rxPin.$assign           = "PA22";
-UART1.peripheral.txPin.$assign           = "PA21";
+UART1.peripheral.txPin.$assign           = "PB15";
 
 UART2.$name                              = "UART_BLUETOOTH";
 UART2.targetBaudRate                     = 115200;

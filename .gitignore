@@ -36,3 +36,8 @@ Desktop.ini
 
 # ---- 压缩包 ----
 *.zip
+
+# ---- 测试编译产物 / Python 缓存 ----
+*.exe
+__pycache__/
+*.pyc

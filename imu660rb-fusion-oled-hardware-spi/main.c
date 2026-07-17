@@ -18,9 +18,6 @@
 /* Set either test to 1 for hardware checks; keep both 0 for normal running. */
 #define MOTOR_ENCODER_TEST                 0
 #define GRAY_SENSOR_TEST                   0
-/* 1: PB21 latches the digit learned from the camera and starts the vision
- * delivery run (2022 F). 0: original task 1-4 press cycle. */
-#define VISION_DELIVERY_MODE               1
 /* ---------------- Parameters to tune on the real car ---------------- */
 
 #define CONTROL_PERIOD_MS                  20U
@@ -30,36 +27,6 @@
 #define START_DELAY_MS                     2000U
 #define MAIXCAM_ENABLE_RETRY_MS             500U
 #define MAIXCAM_LINK_TIMEOUT_MS             500U
-/* Silence longer than this while enabled means the camera likely rebooted
- * (it boots with OCR off), so the ENABLE handshake must restart. */
-#define MAIXCAM_LINK_LOST_MS               1000U
-
-/* ------------- Vision delivery mode (2022 F medicine car) ------------- */
-#define VISION_SCORE_MIN_MILLI             600
-#define VISION_RESULT_FRESH_MS             300U
-/* Camera frame width in pixels; confirm with the OLED X readout on the
- * real camera before trusting turn directions. */
-#define VISION_IMG_WIDTH_PX                320
-#define VISION_IMG_CENTER_X                (VISION_IMG_WIDTH_PX / 2)
-#define VISION_CENTER_DEADBAND_PX          20
-/* Side to turn when the digit sits inside the centre deadband: 1 = right. */
-#define VISION_DEFAULT_TURN_RIGHT          1
-#define VISION_CRUISE_SPEED_CM_S           30.0f
-#define VISION_TURN_FORWARD_SPEED_CM_S     12.0f
-#define VISION_YAW_HOLD_KP                 4.0f
-#define VISION_MAX_HOLD_RATE_DPS           60.0f
-#define VISION_TURN_RATE_LIMIT_DPS         120.0f
-#define VISION_TURN_STEERING_MAX_CM_S      26.0f
-#define VISION_TURN_ANGLE_DEG              90.0f
-#define VISION_TURN_TOLERANCE_DEG          3.0f
-#define VISION_TURN_SETTLE_COUNT           10U
-#define VISION_TURN_TIMEOUT_MS             4000U
-/* Must exceed VISION_RESULT_FRESH_MS so hits latched during a turn go
- * stale before detection re-arms. */
-#define VISION_DETECT_COOLDOWN_MS          1500U
-/* heading_right = VISION_YAW_DIRECTION * euler yaw must increase during a
- * right turn; flip the sign if it moves the other way. */
-#define VISION_YAW_DIRECTION               (-1.0f)
 
 /* Task 2 leader speed is 0.5 m/s; follower may use up to 1.0 m/s. */
 #define LINE_MAX_SPEED_CM_S                100.0f
@@ -182,8 +149,7 @@ typedef enum {
     TASK_1 = 1,
     TASK_2 = 2,
     TASK_3 = 3,
-    TASK_4 = 4,
-    TASK_VISION = 5
+    TASK_4 = 4
 } TaskId;
 
 uint8_t oled_buffer[32];
@@ -235,24 +201,6 @@ static int32_t lap_start_left_count;
 static int32_t lap_start_right_count;
 static int8_t left_motor_duty;
 static int8_t right_motor_duty;
-
-typedef enum {
-    VISION_LEARNING = 0,
-    VISION_STRAIGHT,
-    VISION_TURNING,
-    VISION_COOLDOWN
-} VisionState;
-
-static VisionState vision_state = VISION_LEARNING;
-static uint8_t vision_candidate_digit;
-static uint8_t vision_target_digit;
-/* Right-positive headings (VISION_YAW_DIRECTION * euler yaw), degrees. */
-static float vision_hold_yaw_right_deg;
-static float vision_turn_target_yaw_deg;
-static uint8_t vision_turn_settle_count;
-static uint8_t vision_turn_count;
-static int32_t vision_last_detect_x = -1;
-static unsigned long vision_phase_begin_ms;
 
 static float ClampFloat(float value, float minimum, float maximum)
 {
@@ -1041,198 +989,6 @@ static void GyroLineControl_Update(float dt_s)
     Motor_SetSpeed(MOTOR_RIGHT, right_motor_duty);
 }
 
-static float WrapDeg180(float angle_deg)
-{
-    while (angle_deg > 180.0f) angle_deg -= 360.0f;
-    while (angle_deg < -180.0f) angle_deg += 360.0f;
-    return angle_deg;
-}
-
-static float Vision_HeadingRightDeg(void)
-{
-    return VISION_YAW_DIRECTION * euler.angle.yaw;
-}
-
-/* Track the digit card shown to the camera while waiting for the button.
- * The candidate persists once the card leaves view; a different card
- * replaces it. */
-static void VisionLearning_Update(void)
-{
-    maixcam_ocr_result_t result;
-
-    if (!maixcam_comm_get_latest(&result)) return;
-    if ((uint32_t)((uint32_t)tick_ms - result.received_at_ms) >
-        VISION_RESULT_FRESH_MS) {
-        return;
-    }
-    if (result.digit < 1 || result.digit > 8) return;
-    if (result.score_milli < VISION_SCORE_MIN_MILLI) return;
-    vision_candidate_digit = (uint8_t)result.digit;
-}
-
-/* Called on the loop where the start delay finishes and driving begins. */
-static void VisionDelivery_Reset(void)
-{
-    /* Enter through COOLDOWN so the handheld learning card cannot trigger
-     * a turn right at launch. */
-    vision_state = VISION_COOLDOWN;
-    vision_phase_begin_ms = tick_ms;
-    vision_hold_yaw_right_deg = Vision_HeadingRightDeg();
-    vision_turn_settle_count = 0U;
-    vision_turn_count = 0U;
-    vision_last_detect_x = -1;
-    /* SET_TARGET has no acknowledgement; repeat it once at launch. */
-    if (vision_target_digit != 0U) {
-        (void)maixcam_comm_set_target(vision_target_digit);
-    }
-}
-
-static void VisionDelivery_Update(float dt_s)
-{
-    float raw_yaw_rate_dps;
-    float gyro_filter_alpha;
-    float heading_error_deg;
-    float target_forward_speed;
-    float steering_correction;
-    float left_target_speed;
-    float right_target_speed;
-    bool turning;
-    int16_t left_pulses = encoder_get_left_delta();
-    int16_t right_pulses = encoder_get_right_delta();
-
-    measured_left_speed_cm_s =
-        (float)AbsInt16(left_pulses) * ENCODER_CM_PER_PULSE / dt_s;
-    measured_right_speed_cm_s =
-        (float)AbsInt16(right_pulses) * ENCODER_CM_PER_PULSE / dt_s;
-    raw_yaw_rate_dps = GYRO_Z_DIRECTION * corrected_angular_rate_dps[2];
-
-    gyro_filter_alpha = vision_state == VISION_TURNING ?
-                        GYRO_RATE_FILTER_ALPHA_CURVE :
-                        GYRO_RATE_FILTER_ALPHA_STRAIGHT;
-    if (!gyro_filter_initialized) {
-        measured_yaw_rate_dps = raw_yaw_rate_dps;
-        gyro_filter_initialized = true;
-    } else {
-        measured_yaw_rate_dps += gyro_filter_alpha *
-                                 (raw_yaw_rate_dps -
-                                  measured_yaw_rate_dps);
-    }
-
-    if (vision_state == VISION_STRAIGHT) {
-        maixcam_ocr_result_t result;
-
-        if (maixcam_comm_get_latest(&result) &&
-            (uint32_t)((uint32_t)tick_ms - result.received_at_ms) <=
-                VISION_RESULT_FRESH_MS &&
-            result.digit != 0 &&
-            result.digit == (int32_t)vision_target_digit &&
-            result.score_milli >= VISION_SCORE_MIN_MILLI &&
-            result.center_x >= 0) {
-            bool turn_right;
-
-            if (result.center_x >
-                VISION_IMG_CENTER_X + VISION_CENTER_DEADBAND_PX) {
-                turn_right = true;
-            } else if (result.center_x <
-                       VISION_IMG_CENTER_X - VISION_CENTER_DEADBAND_PX) {
-                turn_right = false;
-            } else {
-                turn_right = VISION_DEFAULT_TURN_RIGHT != 0;
-            }
-
-            vision_last_detect_x = result.center_x;
-            vision_turn_target_yaw_deg =
-                WrapDeg180(vision_hold_yaw_right_deg +
-                           (turn_right ? VISION_TURN_ANGLE_DEG :
-                                         -VISION_TURN_ANGLE_DEG));
-            vision_turn_settle_count = 0U;
-            vision_phase_begin_ms = tick_ms;
-            vision_state = VISION_TURNING;
-        }
-    } else if (vision_state == VISION_TURNING) {
-        heading_error_deg = WrapDeg180(vision_turn_target_yaw_deg -
-                                       Vision_HeadingRightDeg());
-        if (AbsFloat(heading_error_deg) <= VISION_TURN_TOLERANCE_DEG) {
-            if (vision_turn_settle_count < UINT8_MAX) {
-                vision_turn_settle_count++;
-            }
-        } else {
-            vision_turn_settle_count = 0U;
-        }
-        if (vision_turn_settle_count >= VISION_TURN_SETTLE_COUNT ||
-            (unsigned long)(tick_ms - vision_phase_begin_ms) >=
-                VISION_TURN_TIMEOUT_MS) {
-            /* Snap to the ideal heading so successive turns stay square. */
-            vision_hold_yaw_right_deg = vision_turn_target_yaw_deg;
-            vision_turn_count++;
-            vision_phase_begin_ms = tick_ms;
-            vision_state = VISION_COOLDOWN;
-        }
-    } else if (vision_state == VISION_COOLDOWN) {
-        if ((unsigned long)(tick_ms - vision_phase_begin_ms) >=
-            VISION_DETECT_COOLDOWN_MS) {
-            vision_state = VISION_STRAIGHT;
-        }
-    }
-
-    turning = vision_state == VISION_TURNING;
-
-    /* Yaw-angle P loop feeding the existing gyro rate PID. */
-    heading_error_deg = WrapDeg180((turning ? vision_turn_target_yaw_deg :
-                                              vision_hold_yaw_right_deg) -
-                                   Vision_HeadingRightDeg());
-    desired_yaw_rate_dps = ClampFloat(
-        VISION_YAW_HOLD_KP * heading_error_deg,
-        turning ? -VISION_TURN_RATE_LIMIT_DPS : -VISION_MAX_HOLD_RATE_DPS,
-        turning ? VISION_TURN_RATE_LIMIT_DPS : VISION_MAX_HOLD_RATE_DPS);
-
-    target_forward_speed = turning ? VISION_TURN_FORWARD_SPEED_CM_S :
-                                     VISION_CRUISE_SPEED_CM_S;
-    if (commanded_speed_cm_s < target_forward_speed) {
-        commanded_speed_cm_s += START_ACCELERATION_CM_S2 * dt_s;
-        if (commanded_speed_cm_s > target_forward_speed) {
-            commanded_speed_cm_s = target_forward_speed;
-        }
-    } else if (commanded_speed_cm_s > target_forward_speed) {
-        commanded_speed_cm_s -= SPEED_DECELERATION_CM_S2 * dt_s;
-        if (commanded_speed_cm_s < target_forward_speed) {
-            commanded_speed_cm_s = target_forward_speed;
-        }
-    }
-
-    gyro_rate_pid.kp = turning ? GYRO_RATE_KP_CURVE : GYRO_RATE_KP_STRAIGHT;
-    if (turning) {
-        /* Wide clamp lets the inner wheel drop to zero for a tight pivot. */
-        gyro_rate_pid.output_min = -VISION_TURN_STEERING_MAX_CM_S;
-        gyro_rate_pid.output_max = VISION_TURN_STEERING_MAX_CM_S;
-    } else {
-        gyro_rate_pid.output_min = -STEERING_MAX_CORRECTION_CM_S;
-        gyro_rate_pid.output_max = STEERING_MAX_CORRECTION_CM_S;
-    }
-    steering_correction = PID_Update(&gyro_rate_pid,
-                                     desired_yaw_rate_dps -
-                                     measured_yaw_rate_dps,
-                                     dt_s);
-
-    left_target_speed = ClampFloat(commanded_speed_cm_s +
-                                   steering_correction,
-                                   0.0f, LINE_MAX_SPEED_CM_S);
-    right_target_speed = ClampFloat(commanded_speed_cm_s -
-                                    steering_correction,
-                                    0.0f, LINE_MAX_SPEED_CM_S);
-
-    left_motor_duty = WheelSpeedControl_Update(&left_speed_pid,
-                                               left_target_speed,
-                                               measured_left_speed_cm_s,
-                                               dt_s);
-    right_motor_duty = WheelSpeedControl_Update(&right_speed_pid,
-                                                right_target_speed,
-                                                measured_right_speed_cm_s,
-                                                dt_s);
-    Motor_SetSpeed(MOTOR_LEFT, left_motor_duty);
-    Motor_SetSpeed(MOTOR_RIGHT, right_motor_duty);
-}
-
 /* Returns true only on the loop where the 2 second delay finishes. */
 static bool StartState_Update(unsigned long now_ms)
 {
@@ -1241,21 +997,10 @@ static bool StartState_Update(unsigned long now_ms)
     if (run_state != RUN_STATE_RUNNING) Motor_Stop();
 
     if (press_event && run_state != RUN_STATE_RUNNING) {
-#if VISION_DELIVERY_MODE
-        /* Ignore the button until the camera has shown us a digit. */
-        if (vision_candidate_digit != 0U) {
-            vision_target_digit = vision_candidate_digit;
-            (void)maixcam_comm_set_target(vision_target_digit);
-            selected_task = TASK_VISION;
-            run_state = RUN_STATE_START_DELAY;
-            start_delay_begin_ms = now_ms;
-        }
-#else
         selected_task = selected_task >= TASK_4 ? TASK_1 :
                                                   (TaskId)(selected_task + 1);
         run_state = RUN_STATE_START_DELAY;
         start_delay_begin_ms = now_ms;
-#endif
     }
 
     if (run_state == RUN_STATE_START_DELAY) {
@@ -1263,7 +1008,6 @@ static bool StartState_Update(unsigned long now_ms)
         if ((unsigned long)(now_ms - start_delay_begin_ms) >=
             START_DELAY_MS) {
             Controller_Reset();
-            if (selected_task == TASK_VISION) VisionDelivery_Reset();
             Motor_On();
             run_state = RUN_STATE_RUNNING;
             return true;
@@ -1275,6 +1019,7 @@ static bool StartState_Update(unsigned long now_ms)
 
 static void GyroLineControl_Show(void)
 {
+    uint8_t black_count = CountBlackSensors(gray_black_bits);
     float display_distance_cm;
     maixcam_ocr_result_t ocr_result;
 
@@ -1287,29 +1032,8 @@ static void GyroLineControl_Show(void)
     sprintf((char *)oled_buffer, "TASK:%u               ",
             (unsigned int)selected_task);
     OLED_ShowString(0, 0, oled_buffer, 8);
-#if VISION_DELIVERY_MODE
-    {
-        char vision_state_char;
-
-        if (run_state == RUN_STATE_WAIT_BUTTON) {
-            vision_state_char = 'L';
-        } else if (run_state == RUN_STATE_START_DELAY) {
-            vision_state_char = 'D';
-        } else if (vision_state == VISION_TURNING) {
-            vision_state_char = 'T';
-        } else if (vision_state == VISION_COOLDOWN) {
-            vision_state_char = 'C';
-        } else {
-            vision_state_char = 'S';
-        }
-        sprintf((char *)oled_buffer, "V:%c TGT:%u N:%u    ",
-                vision_state_char, (unsigned int)vision_target_digit,
-                (unsigned int)vision_turn_count);
-    }
-#else
     sprintf((char *)oled_buffer, "BLACK:%u              ",
-            (unsigned int)CountBlackSensors(gray_black_bits));
-#endif
+            (unsigned int)black_count);
     OLED_ShowString(0, 1, oled_buffer, 8);
     sprintf((char *)oled_buffer, "Yaw:%6.1f          ", euler.angle.yaw);
     OLED_ShowString(0, 2, oled_buffer, 8);
@@ -1332,22 +1056,13 @@ static void GyroLineControl_Show(void)
                 (unsigned int)task3_lap_number);
         OLED_ShowString(0, 6, oled_buffer, 16);
     } else {
-#if VISION_DELIVERY_MODE
-        /* Learning candidate and the centre X of the last turn trigger. */
-        sprintf((char *)oled_buffer, "C:%u X:%ld         ",
-                (unsigned int)vision_candidate_digit,
-                (long)vision_last_detect_x);
-        OLED_ShowString(0, 6, oled_buffer, 8);
-#else
         OLED_ShowString(0, 6, (uint8_t *)"                     ", 8);
-#endif
         if (maixcam_comm_get_latest(&ocr_result) &&
             (uint32_t)((uint32_t)tick_ms - ocr_result.received_at_ms) <=
                 MAIXCAM_LINK_TIMEOUT_MS) {
-            sprintf((char *)oled_buffer, "OCR:%ld S%ld X%ld   ",
+            sprintf((char *)oled_buffer, "OCR:%ld S:%ld        ",
                     (long)ocr_result.digit,
-                    (long)ocr_result.score_milli,
-                    (long)ocr_result.center_x);
+                    (long)ocr_result.score_milli);
         } else {
             sprintf((char *)oled_buffer, "OCR:DISCONNECTED     ");
         }
@@ -1415,25 +1130,7 @@ int main(void)
         if (have_ocr_result &&
             ocr_result.sequence != maixcam_last_sequence_seen) {
             maixcam_last_sequence_seen = ocr_result.sequence;
-            if (!maixcam_handshake_complete) {
-                maixcam_handshake_complete = true;
-#if VISION_DELIVERY_MODE
-                /* The camera may have rebooted, or kept a stale target
-                 * across an MCU reset; re-assert it on every handshake. */
-                if (vision_target_digit != 0U) {
-                    (void)maixcam_comm_set_target(vision_target_digit);
-                } else {
-                    (void)maixcam_comm_reset();
-                }
-#endif
-            }
-        }
-        if (maixcam_handshake_complete && have_ocr_result &&
-            (uint32_t)((uint32_t)now_ms - ocr_result.received_at_ms) >
-                MAIXCAM_LINK_LOST_MS) {
-            /* Enabled cameras stream at 10 Hz even with no digit in view,
-             * so silence this long means the link or camera went down. */
-            maixcam_handshake_complete = false;
+            maixcam_handshake_complete = true;
         }
         if (!maixcam_handshake_complete &&
             (unsigned long)(now_ms - last_maixcam_enable_ms) >=
@@ -1444,18 +1141,12 @@ int main(void)
 
         if (started_now) last_control_ms = now_ms;
 
-        if (run_state == RUN_STATE_WAIT_BUTTON) VisionLearning_Update();
-
         if (run_state == RUN_STATE_RUNNING &&
             (unsigned long)(now_ms - last_control_ms) >=
             CONTROL_PERIOD_MS) {
             float dt_s = (float)(now_ms - last_control_ms) / 1000.0f;
             last_control_ms = now_ms;
-            if (selected_task == TASK_VISION) {
-                VisionDelivery_Update(dt_s);
-            } else {
-                GyroLineControl_Update(dt_s);
-            }
+            GyroLineControl_Update(dt_s);
         }
 
         if ((unsigned long)(now_ms - last_display_ms) >=
