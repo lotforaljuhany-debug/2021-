@@ -1,0 +1,38 @@
+# ---- CCS / TI ARM 构建产物 ----
+Debug/
+Release/
+*.o
+*.obj
+*.d
+*.d_raw
+*.map
+*.out
+*.hex
+*.bin
+*.lst
+*.rov.xml
+*.launches
+
+# ---- SysConfig 生成物在 Debug/ 内，已随上面忽略；保留 .syscfg 源文件 ----
+
+# ---- AI / 编辑器工具目录 ----
+.agents/
+.claude/
+.codex/
+.theia/
+.vscode/
+.idea/
+
+# ---- 临时文件 ----
+tmp/
+*.tmp
+*.log
+*.bak
+
+# ---- 操作系统 ----
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# ---- 压缩包 ----
+*.zip
